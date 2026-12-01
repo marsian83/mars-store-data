@@ -1,0 +1,148 @@
+name: catalog
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      squash:
+        description: Squash icons/ to the files the new catalog names
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: catalog
+  cancel-in-progress: false
+
+env:
+  CURATED: dotfiles/mars/.local/share/mars/store/curated.toml
+  CORE: dotfiles/src/mars-shell/core
+  OUT: ${{ github.workspace }}/out
+  CACHE_DIR: ${{ github.workspace }}/build-cache
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - name: Check out this repo
+        uses: actions/checkout@v4
+        with:
+          path: data
+          fetch-depth: 1
+
+      - name: Check out the dotfiles (builder and curated.toml)
+        uses: actions/checkout@v4
+        with:
+          repository: marsian83/dotfiles
+          ssh-key: ${{ secrets.DOTFILES_DEPLOY_KEY }}
+          path: dotfiles
+          fetch-depth: 1
+          persist-credentials: true
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /src/mars-shell/core/
+            /mars/.local/share/mars/store/curated.toml
+
+      - name: Install Rust stable
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Restore the cargo cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            ${{ env.CORE }}/target
+          key: cargo-${{ runner.os }}-${{ hashFiles('dotfiles/src/mars-shell/core/Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+
+      - name: Restore the builder cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.CACHE_DIR }}
+          key: store-build-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: store-build-
+
+      - name: Build mars-store-build
+        working-directory: ${{ env.CORE }}
+        run: cargo build --release --locked -p mars-store-build
+
+      - name: Build the catalog
+        run: |
+          rm -rf "$OUT"
+          "$CORE/target/release/mars-store-build" "$CURATED" "$OUT" "$CACHE_DIR"
+          test -s "$OUT/catalog-v1.mcat.gz"
+
+      - name: Decide whether this is a squash run
+        id: squash
+        run: |
+          if [ "$(date -u +%d)" = 01 ] || [ "${{ inputs.squash }}" = true ]; then
+            echo "squash=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Commit new icons
+        if: steps.squash.outputs.squash != 'true'
+        working-directory: data
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          mkdir -p icons
+          added=0
+          for icon in "$OUT"/icons/*.png; do
+            name=$(basename "$icon")
+            if [ ! -e "icons/$name" ]; then
+              cp "$icon" "icons/$name"
+              added=$((added + 1))
+            fi
+          done
+          git add icons
+          if ! git diff --cached --quiet; then
+            git commit -q -m "Add $added icons ($(date -u +%F))"
+            git push -q origin HEAD:main
+          fi
+
+      - name: Squash icons to the ones the catalog names
+        if: steps.squash.outputs.squash == 'true'
+        working-directory: data
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git rm -rq --cached --ignore-unmatch icons
+          rm -rf icons
+          mkdir icons
+          cp "$OUT"/icons/*.png icons/
+          git add icons
+          commit=$(git commit-tree "$(git write-tree)" -m "Icons the catalog of $(date -u +%F) names")
+          git push -q --force origin "$commit:refs/heads/main"
+          if git ls-remote --exit-code --tags origin refs/tags/catalog >/dev/null; then
+            git push -q --force origin "$commit:refs/tags/catalog"
+          fi
+
+      - name: Publish the catalog
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view catalog -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create catalog -R "$GITHUB_REPOSITORY" --target main \
+              --title "Store catalog" \
+              --notes "Rebuilt every day from marsian83/dotfiles. The asset is replaced in place."
+          fi
+          gh release upload catalog "$OUT/catalog-v1.mcat.gz" -R "$GITHUB_REPOSITORY" --clobber
+
+      - name: Propose dropping broken curated lines
+        env:
+          GH_TOKEN: ${{ secrets.DOTFILES_PR_TOKEN }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::warning::DOTFILES_PR_TOKEN is not set; broken curated lines are only logged."
+            cat "$OUT/broken.txt"
+            exit 0
+          fi
+          bash data/.github/scripts/curated-pr.sh "$GITHUB_WORKSPACE/dotfiles" "$OUT/broken.txt"
