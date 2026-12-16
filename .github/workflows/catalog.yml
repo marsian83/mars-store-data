@@ -19,8 +19,10 @@ concurrency:
 
 env:
   CURATED: dotfiles/mars/.local/share/mars/store/curated.toml
+  DRIVERS: dotfiles/mars/.local/share/mars/store/drivers.toml
   CORE: dotfiles/src/mars-shell/core
   OUT: ${{ github.workspace }}/out
+  DRIVERS_OUT: ${{ github.workspace }}/drivers-out
   CACHE_DIR: ${{ github.workspace }}/build-cache
 
 jobs:
@@ -34,7 +36,7 @@ jobs:
           path: data
           fetch-depth: 1
 
-      - name: Check out the dotfiles (builder and curated.toml)
+      - name: Check out the dotfiles (builder, curated.toml and drivers.toml)
         uses: actions/checkout@v4
         with:
           repository: marsian83/dotfiles
@@ -46,6 +48,7 @@ jobs:
           sparse-checkout: |
             /src/mars-shell/core/
             /mars/.local/share/mars/store/curated.toml
+            /mars/.local/share/mars/store/drivers.toml
 
       - name: Install Rust stable
         run: |
@@ -73,6 +76,42 @@ jobs:
       - name: Build mars-store-build
         working-directory: ${{ env.CORE }}
         run: cargo build --release --locked -p mars-store-build
+
+      - name: Make sure the release exists
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view catalog -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create catalog -R "$GITHUB_REPOSITORY" --target main \
+              --title "Store catalog" \
+              --notes "Rebuilt every day from marsian83/dotfiles. The assets are replaced in place."
+          fi
+
+      - name: Check the driver catalog
+        id: drivers
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLISHED_DIR: ${{ github.workspace }}/drivers-published
+        run: |
+          rm -rf "$DRIVERS_OUT" "$PUBLISHED_DIR"
+          mkdir -p "$PUBLISHED_DIR"
+          published=()
+          assets=$(gh release view catalog -R "$GITHUB_REPOSITORY" --json assets -q '.assets[].name')
+          if grep -qx drivers-v1.toml <<<"$assets"; then
+            gh release download catalog -R "$GITHUB_REPOSITORY" -p drivers-v1.toml -D "$PUBLISHED_DIR"
+            published=("$PUBLISHED_DIR/drivers-v1.toml")
+          else
+            echo "No published drivers-v1.toml yet; any serial is accepted."
+          fi
+          "$CORE/target/release/mars-store-build" drivers "$DRIVERS" "$DRIVERS_OUT" "${published[@]}"
+          test -s "$DRIVERS_OUT/drivers-v1.toml"
+
+      - name: Publish the driver catalog
+        if: steps.drivers.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload catalog "$DRIVERS_OUT/drivers-v1.toml" -R "$GITHUB_REPOSITORY" --clobber
 
       - name: Build the catalog
         run: |
@@ -128,13 +167,7 @@ jobs:
       - name: Publish the catalog
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          if ! gh release view catalog -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release create catalog -R "$GITHUB_REPOSITORY" --target main \
-              --title "Store catalog" \
-              --notes "Rebuilt every day from marsian83/dotfiles. The asset is replaced in place."
-          fi
-          gh release upload catalog "$OUT/catalog-v1.mcat.gz" -R "$GITHUB_REPOSITORY" --clobber
+        run: gh release upload catalog "$OUT/catalog-v1.mcat.gz" -R "$GITHUB_REPOSITORY" --clobber
 
       - name: Propose dropping broken curated lines
         env:
@@ -146,3 +179,9 @@ jobs:
             exit 0
           fi
           bash data/.github/scripts/curated-pr.sh "$GITHUB_WORKSPACE/dotfiles" "$OUT/broken.txt"
+
+      - name: Fail the run when the driver catalog was refused
+        if: steps.drivers.outcome == 'failure'
+        run: |
+          echo "::error::drivers.toml failed its checks; machines keep the last published copy."
+          exit 1
