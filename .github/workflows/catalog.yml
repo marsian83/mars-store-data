@@ -18,7 +18,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  CURATED: dotfiles/mars/.local/share/mars/store/curated.toml
+  CURATED: dotfiles/mars/.local/share/mars/store/curated
   DRIVERS: dotfiles/mars/.local/share/mars/store/drivers.toml
   CORE: dotfiles/src/mars-shell/core
   OUT: ${{ github.workspace }}/out
@@ -36,7 +36,7 @@ jobs:
           path: data
           fetch-depth: 1
 
-      - name: Check out the dotfiles (builder, curated.toml and drivers.toml)
+      - name: Check out the dotfiles (builder, curated/ and drivers.toml)
         uses: actions/checkout@v4
         with:
           repository: marsian83/dotfiles
@@ -47,7 +47,7 @@ jobs:
           sparse-checkout-cone-mode: false
           sparse-checkout: |
             /src/mars-shell/core/
-            /mars/.local/share/mars/store/curated.toml
+            /mars/.local/share/mars/store/curated/
             /mars/.local/share/mars/store/drivers.toml
 
       - name: Install Rust stable

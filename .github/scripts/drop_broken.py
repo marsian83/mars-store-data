@@ -1,10 +1,11 @@
 import json
+import os
 import re
 import sys
 import tomllib
 
-HEADER = re.compile(r"^\s*\[\[(link|list|variant)\]\]\s*(#.*)?$")
-ENTRY = re.compile(r"^\[\[(link|list|variant)\]\] entry (\d+): (.*)$")
+HEADER = re.compile(r"^\s*\[\[(link|list|variant|app)\]\]\s*(#.*)?$")
+ENTRY = re.compile(r"^([^/\s]+\.toml) \[\[(link|list|variant|app)\]\] entry (\d+): (.*)$")
 MISSING_APP = re.compile(r"^(\S+) is not in the catalog$")
 APPS = re.compile(r"^(\s*)apps\s*=\s*\[.*?\]", re.DOTALL | re.MULTILINE)
 
@@ -36,23 +37,9 @@ def without_apps(block, gone):
     return (text[: match.start()] + written + text[match.end() :]).splitlines(keepends=True)
 
 
-def main(curated_path, broken_path, body_path):
-    with open(curated_path, encoding="utf-8") as file:
+def dropped_in(path, dropped, missing):
+    with open(path, encoding="utf-8") as file:
         lines = file.readlines()
-    with open(broken_path, encoding="utf-8") as file:
-        report = [line.rstrip("\n") for line in file if line.strip()]
-    dropped = set()
-    missing = {}
-    for line in report:
-        entry = ENTRY.match(line)
-        if not entry:
-            continue
-        table, position, reason = entry.group(1), int(entry.group(2)), entry.group(3)
-        app = MISSING_APP.match(reason)
-        if table == "list" and app:
-            missing.setdefault(position, set()).add(app.group(1))
-        else:
-            dropped.add((table, position))
     preamble, found = blocks(lines)
     written = list(preamble)
     counts = {}
@@ -68,8 +55,29 @@ def main(curated_path, broken_path, body_path):
         written.extend(block)
     text = "".join(written).rstrip("\n") + "\n"
     tomllib.loads(text)
-    with open(curated_path, "w", encoding="utf-8") as file:
+    with open(path, "w", encoding="utf-8") as file:
         file.write(text)
+
+
+def main(curated_folder, broken_path, body_path):
+    with open(broken_path, encoding="utf-8") as file:
+        report = [line.rstrip("\n") for line in file if line.strip()]
+    dropped = {}
+    missing = {}
+    for line in report:
+        entry = ENTRY.match(line)
+        if not entry:
+            continue
+        name, table, position, reason = entry.group(1), entry.group(2), int(entry.group(3)), entry.group(4)
+        app = MISSING_APP.match(reason)
+        if table == "list" and app:
+            missing.setdefault(name, {}).setdefault(position, set()).add(app.group(1))
+        else:
+            dropped.setdefault(name, set()).add((table, position))
+    for name in sorted(set(dropped) | set(missing)):
+        path = os.path.join(curated_folder, name)
+        if os.path.isfile(path):
+            dropped_in(path, dropped.get(name, set()), missing.get(name, {}))
     with open(body_path, "w", encoding="utf-8") as file:
         file.write(
             "The daily Store catalog build found curated lines that no longer work, "
